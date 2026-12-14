@@ -1,3 +1,4 @@
+import { conferenceEventOf } from "../conference/Conference.js";
 import { Type, type Static, type TSchema } from "@sinclair/typebox";
 import type { AgentSpawnPresentation, MessageMode } from "@slopus/happy-agent-client";
 
@@ -113,6 +114,7 @@ export function messageResource(
     options: MessageProjectionOptions,
 ): Record<string, unknown> {
     const role = historyRole(message.role);
+    const conference = conferenceEventOf(message);
     return {
         id: message.recordId,
         role,
@@ -128,6 +130,7 @@ export function messageResource(
             ? { notice: structuredClone(message.notice) }
             : {}),
         metadata: {
+            ...(conference ? { happyConference: conference } : {}),
             ...(role === "user" && message.userId !== undefined ? { userId: message.userId } : {}),
             ...(message.provider === undefined ? {} : { providerId: message.provider }),
             ...(message.model === undefined ? {} : { modelId: message.model }),
@@ -141,7 +144,7 @@ export function messageResource(
                 ? {}
                 : { senderAgentExplanation: message.senderAgentExplanation }),
         },
-        ...(role === "user" && message.clientMetadata !== undefined
+        ...(role === "user" && !conference && message.clientMetadata !== undefined
             ? { clientMetadata: message.clientMetadata }
             : {}),
         ...(role === "user" && message.quote !== undefined

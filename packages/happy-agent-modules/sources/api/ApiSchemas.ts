@@ -17,6 +17,7 @@ export {
     startCloudAuthorizationRequestSchema,
 } from "@slopus/happy-agent-client";
 
+import { conferenceRequestSchema } from "../conference/Conference.js";
 import { fileRequestBlockSchema } from "../attachments/index.js";
 import { createTerminalInputSchema, resizeTerminalInputSchema } from "../terminals/index.js";
 import { acceptedPermissionModeSchema } from "../impl/permissionModes.js";
@@ -230,6 +231,7 @@ const messageSendContentSchema = Type.Union([
 export const messageSendBodySchema = Type.Object(
     {
         clientMetadata: Type.Optional(clientMetadataSchema),
+        happyConference: Type.Optional(conferenceRequestSchema),
         content: Type.Optional(messageSendContentSchema),
         /** The sending device, as reported to `PUT /v0/environment`. */
         deviceId: Type.Optional(userDeviceIdSchema),
@@ -239,7 +241,7 @@ export const messageSendBodySchema = Type.Object(
         profile: Type.Optional(agentRequestProfileSchema),
         /** Retired provenance accepted from older clients and ignored by the send route. */
         quickReply: Type.Optional(Type.Unknown()),
-        text: Type.String({ minLength: 1, maxLength: 1_000_000 }),
+        text: Type.String({ maxLength: 1_000_000 }),
     },
     { additionalProperties: false },
 );

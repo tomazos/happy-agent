@@ -2978,7 +2978,9 @@ export class HistoryModule implements AgentModule {
                 ? (happyMetadata as HappyMessageMetadata).remoteMessageId
                 : undefined;
             await this.#beginRun(ctx, scope.agent.id, runId, accepted.kind, acceptedAt);
-            const isSystem = accepted.message.role === "system";
+            // The provider sees the person's original input in its private session.
+            // The shared transcript records only the turn event on subsequent speakers.
+            const isSystem = accepted.message.role === "system" || pending?.role === "system";
             // A guest of an exported bot is a person too, so their message is shown as theirs.
             // Only the trust that the user origin carries elsewhere is withheld from it.
             const fromUser =
@@ -3018,6 +3020,14 @@ export class HistoryModule implements AgentModule {
                 blocks,
                 recordId: accepted.id,
                 role: isSystem ? "system" : fromUser ? "user" : "agent",
+                ...(pending?.happyConference
+                    ? {
+                          clientMetadata: {
+                              ...clientMetadata,
+                              happyConference: pending.happyConference,
+                          },
+                      }
+                    : {}),
                 runId,
                 ...(fromUser
                     ? {
@@ -3026,7 +3036,9 @@ export class HistoryModule implements AgentModule {
                               (accepted.kind === "steering" ? "steer" : "queue"),
                           ...(mode === undefined ? {} : { mode }),
                           profile: pending?.profile ?? accepted.profile,
-                          ...(clientMetadata === undefined ? {} : { clientMetadata }),
+                          ...(clientMetadata === undefined || pending?.happyConference
+                              ? {}
+                              : { clientMetadata }),
                           ...(userId === undefined ? {} : { userId }),
                           ...(quote === undefined ? {} : { quote }),
                           ...(quickReply === undefined ? {} : { quickReply }),

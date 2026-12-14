@@ -411,6 +411,12 @@ import {
 } from "./ApiArtifactFiles.js";
 import { contentDisposition, sendStoredFile } from "./sendStoredFile.js";
 import { writeZip, type ZipItem } from "../surfaces/vaults/zip/writeZip.js";
+import {
+    conferenceCaption,
+    conferenceContextKey,
+    conferenceEventOf,
+} from "../conference/Conference.js";
+import { conferenceCheckTurn, conferenceInput, conferenceResolve } from "./ApiConference.js";
 import { ApiError, invalidRequest, notFound, unsupported, type ApiErrorCode } from "./ApiError.js";
 import { ApiEventJournal, type ApiEvent } from "./ApiEventJournal.js";
 import {
@@ -4870,7 +4876,9 @@ export class ApiModule implements AgentModule {
         }
         const projected = this.#messageResource(message);
         const role = projected["role"];
-        const fromUser = role === "user";
+        // Conference turn events already have the API's pending announcement.
+        // Accept them by ID, exactly once, at the same run boundary as a human send.
+        const announced = role === "user" || conferenceEventOf(message) !== undefined;
         const hidden = messageHiddenFromUser(message);
         if (payload?.["joinedRun"] === true) {
             // Steering from another agent or the system continues the announced run: the message
@@ -4886,7 +4894,7 @@ export class ApiModule implements AgentModule {
             await this.#appendAgentUpdate(ctx, event, { updatedAt: event.occurredAt });
             return;
         }
-        if (!fromUser) {
+        if (!announced) {
             if (!hidden) {
                 this.#journal.append(
                     "message.created",
@@ -5937,7 +5945,20 @@ export class ApiModule implements AgentModule {
             if (serviceTier === undefined) {
                 throw invalidRequest("The selected service tier is unavailable.");
             }
-            const requested = [{ type: "text" as const, text: body.text }, ...(body.content ?? [])];
+            const userId = this.#team.enabled ? teamUser(ctx)?.id : undefined;
+            const conference = await conferenceResolve(
+                ctx,
+                this.#history,
+                agentId,
+                id,
+                userId,
+                body,
+                this.#config.models,
+            );
+            const original = conference?.original;
+            const requested = original
+                ? conferenceInput(original)
+                : [{ type: "text" as const, text: body.text }, ...(body.content ?? [])];
             const files = requested.filter(
                 (block): block is FileRequestBlock => block.type === "file",
             );
@@ -5954,7 +5975,6 @@ export class ApiModule implements AgentModule {
                 (block): block is Exclude<(typeof requested)[number], FileRequestBlock> =>
                     block.type !== "file",
             );
-            const userId = this.#team.enabled ? teamUser(ctx)?.id : undefined;
             const profile = decodeRequestProfile(body.profile);
             const options: AgentBaseMessageOptions = {
                 id,
@@ -5968,7 +5988,13 @@ export class ApiModule implements AgentModule {
                 permissionMode: body.mode.permissionMode,
                 profile,
                 metadata: {
-                    ...USER_MESSAGE_ORIGIN_METADATA,
+                    ...(original ? {} : USER_MESSAGE_ORIGIN_METADATA),
+                    ...(conference
+                        ? {
+                              happyConference: conference.event,
+                              contextKey: conferenceContextKey(conference.event),
+                          }
+                        : {}),
                     ...(userId === undefined ? {} : { userId }),
                     mode: body.mode,
                     ...(body.clientMetadata === undefined
@@ -5983,11 +6009,15 @@ export class ApiModule implements AgentModule {
             let pending: HistoryPendingMessage = {
                 id,
                 agentId,
-                role: "user",
+                role: original ? "system" : "user",
+                ...(conference ? { happyConference: conference.event } : {}),
                 status: "pending",
                 delivery,
                 createdAt,
-                blocks: this.#history.inputBlocks(content),
+                blocks:
+                    original && conference
+                        ? [{ type: "text", text: conferenceCaption(conference.event) }]
+                        : this.#history.inputBlocks(content),
                 ...(userId === undefined ? {} : { userId }),
                 mode: body.mode,
                 profile,
@@ -6008,11 +6038,15 @@ export class ApiModule implements AgentModule {
             try {
                 await ctx.inTx(async (txCtx) => {
                     await this.#assertUserControlledAgent(txCtx, agentId);
+                    if (conference)
+                        await conferenceCheckTurn(txCtx, this.#history, agentId, conference.event);
                     if (files.length > 0) {
                         // The files are checked and marked sent atomically with the message. The
                         // stored message keeps each file's block; the model reads the file's
                         // picture or text when it is small enough, and otherwise a line naming it.
-                        const sent = await this.#attachments!.send(txCtx, agentId, files);
+                        const sent = original
+                            ? original.blocks.filter((block) => block.type === "file")
+                            : await this.#attachments!.send(txCtx, agentId, files);
                         let next = 0;
                         const blocks: HistoryPendingMessage["blocks"][number][] = [];
                         content = [];
@@ -6026,7 +6060,7 @@ export class ApiModule implements AgentModule {
                             blocks.push(file);
                             content.push(...this.#attachments!.modelInput(file, bodies!));
                         }
-                        pending = { ...pending, blocks };
+                        if (!original) pending = { ...pending, blocks };
                     }
                     await this.#history.queuePending(txCtx, pending);
                     // A person writing in a task joins the teammates they mention and marks the
@@ -6035,7 +6069,7 @@ export class ApiModule implements AgentModule {
                         userId === undefined
                             ? undefined
                             : await this.#tasks?.forAgent(txCtx, agentId);
-                    if (task !== undefined && userId !== undefined) {
+                    if (!original && task !== undefined && userId !== undefined) {
                         await this.#teammates?.mention(txCtx, {
                             taskId: task.id,
                             senderUserId: userId,
@@ -10041,7 +10075,10 @@ export class ApiModule implements AgentModule {
     ): Promise<Record<string, unknown> | undefined> {
         const accepted = await this.#history.message(ctx, agentId, messageId);
         if (accepted !== undefined) {
-            if (accepted.role !== "user") {
+            if (
+                accepted.role !== "user" &&
+                !(accepted.role === "system" && conferenceEventOf(accepted))
+            ) {
                 throw new ApiError(409, "conflict", "The message ID is already in use.");
             }
             return this.#messageResource(accepted);
@@ -12755,13 +12792,20 @@ function pendingMessageResource(pending: HistoryPendingMessage): Record<string, 
         ...messageResource(
             {
                 recordId: pending.id,
-                role: "user",
+                role: pending.role,
                 blocks: pending.blocks,
                 at: pending.createdAt,
                 ...(pending.userId === undefined ? {} : { userId: pending.userId }),
-                ...(pending.clientMetadata === undefined
-                    ? {}
-                    : { clientMetadata: pending.clientMetadata }),
+                ...(pending.happyConference
+                    ? {
+                          clientMetadata: {
+                              ...pending.clientMetadata,
+                              happyConference: pending.happyConference,
+                          },
+                      }
+                    : pending.clientMetadata === undefined
+                      ? {}
+                      : { clientMetadata: pending.clientMetadata }),
                 ...(pending.quickReply === undefined ? {} : { quickReply: pending.quickReply }),
                 delivery: pending.delivery,
                 mode: pending.mode,

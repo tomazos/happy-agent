@@ -1,3 +1,4 @@
+import { conferenceEventSchema } from "../conference/Conference.js";
 import { Type, type Static } from "@sinclair/typebox";
 import { agentRequestProfileSchema } from "@slopus/happy-agent-base";
 import { userIdSchema } from "@slopus/happy-agent-client";
@@ -39,7 +40,8 @@ export const historyPendingMessageSchema = Type.Object(
     {
         id: historyRecordIdSchema,
         agentId: historyAgentIdSchema,
-        role: Type.Literal("user"),
+        role: Type.Union([Type.Literal("user"), Type.Literal("system")]),
+        happyConference: Type.Optional(conferenceEventSchema),
         status: Type.Literal("pending"),
         delivery: Type.Union([Type.Literal("queue"), Type.Literal("steer")]),
         createdAt: historyTimestampSchema,

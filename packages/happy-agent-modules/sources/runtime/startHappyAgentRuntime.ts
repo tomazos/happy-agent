@@ -71,6 +71,7 @@ import { HistoryModule } from "../history/index.js";
 import { ImageGenerationModule } from "../imageGeneration/index.js";
 import { MenuBarModule } from "../menuBar/index.js";
 import { McpModule } from "../mcp/index.js";
+import { ConferenceModule } from "../conference/ConferenceModule.js";
 import { ModelSwitchModule } from "../modelSwitch/ModelSwitchModule.js";
 import { NodeModule } from "../node/index.js";
 import { ObservationModule } from "../observation/index.js";
@@ -950,6 +951,7 @@ export async function startHappyAgentRuntime(
             toolDiscovery,
             history,
             modelSwitch,
+            new ConferenceModule(history),
             permissions,
             autoModule,
             presence,

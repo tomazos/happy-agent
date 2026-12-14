@@ -65,6 +65,8 @@ export class ModelSwitchModule implements AgentModule {
         ): Promise<SessionSystemMessage | undefined> => {
             // A compatible change carries the history across, so there is nothing to explain.
             if (!change.wasReset) return undefined;
+            // Each conference speaker has an independent history and receives its own delta.
+            if (change.contextKey?.startsWith("conference:")) return undefined;
             // An agent that never had a model never held a conversation either: its first message
             // settles the selection rather than replacing one. The base still reports that as a
             // reset because the empty context is discarded, but there is no erased work to inherit,
