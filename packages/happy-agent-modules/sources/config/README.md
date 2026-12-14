@@ -172,8 +172,10 @@ nothing to decide it, the ask is refused. Antigravity is the exception: it runs 
 own tools, only Happy's over MCP, which Happy's sandbox and reviewer decide like any Happy agent's.
 
 An agent on any harness may start sub-agents and subtasks on every enabled harness; there is no
-per-harness reach setting. `harnessUsage` reads Antigravity's quota from `agy -p /usage` (`impl/harnessUsage.ts`), at most
-every five minutes per account, for `agent_options({ usage: true })` to show.
+per-harness reach setting. `harnessUsage` reads Antigravity's quota with `agy usage --json`
+(`impl/harnessUsage.ts`). This command sends no prompt. `agent_options({ usage: true })` reuses
+the report for five minutes. A provider refresh shares an in-flight command or updates the
+cache with a fresh report. Only the Gemini group contributes to `geminiUsage`.
 
 After startup, configuration renews enabled Codex and Grok session logins in the background,
 then repeats three hours after each completed pass. Hidden enabled accounts are included;

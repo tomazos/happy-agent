@@ -57,6 +57,7 @@ export type { UnavailableCredentialFailure } from "./impl/ProviderCredentialFail
 export type { RoundRobinAccountFailure as SmartRouteAccountFailure } from "./impl/RoundRobinRouterProvider.js";
 export type { ProviderSignInObservation } from "./impl/ProviderAccountFailures.js";
 export type { ProviderLoginChange } from "./ProviderLoginChange.js";
+export type { GeminiUsage } from "./impl/harnessUsage.js";
 export type { ProviderLoginTimes } from "./impl/readProviderLogin.js";
 export type { ProviderSignIn } from "./impl/ProviderCredentialsUnavailableError.js";
 export type {

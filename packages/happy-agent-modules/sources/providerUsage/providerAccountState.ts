@@ -25,7 +25,7 @@ export type ProviderAccountState =
  * measured.
  */
 export function providerAccountState(
-    usage: ProviderUsage | null,
+    usage: Pick<ProviderUsage, "windows"> | null,
     now: number,
 ): ProviderAccountState {
     if (usage === null) return { kind: "measured" };
@@ -40,7 +40,7 @@ export function providerAccountState(
         : { kind: "resetPassed", resetAt };
 }
 
-export function windowsOf(usage: ProviderUsage): (ProviderUsageWindow | null)[] {
+export function windowsOf(usage: Pick<ProviderUsage, "windows">): (ProviderUsageWindow | null)[] {
     return [
         usage.windows.fiveHour,
         usage.windows.weekly,

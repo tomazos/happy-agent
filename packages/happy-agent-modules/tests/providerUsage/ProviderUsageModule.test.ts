@@ -139,6 +139,43 @@ function window(usedPercent: number, resetsAt: number) {
 }
 
 describe("ProviderUsageModule", () => {
+    it("keeps the previous reading without probing on a forced quota-only refresh", async () => {
+        vi.useFakeTimers({ now: 1_800_000_000_000 });
+        const harness = await createHarness({ sources: ["claude"], start: true });
+        await vi.advanceTimersByTimeAsync(0);
+        harness.answer(async () =>
+            reading({
+                windows: {
+                    fiveHour: null,
+                    weekly: window(35, Date.now() + 86_400_000),
+                    monthly: null,
+                },
+            }),
+        );
+        await harness.module.refresh(harness.ctx, "claude");
+        let probes = 0;
+        harness.answer(async (_id, method) => {
+            if (!method?.shouldProbe?.()) return null;
+            probes += 1;
+            return reading();
+        });
+        const result = harness.module.requestRefresh(harness.ctx, {
+            providerIds: ["claude"],
+            quotaOnly: true,
+            force: true,
+        });
+        expect(result.started).toEqual(["claude"]);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(probes).toBe(0);
+        expect(harness.entry("claude")).toMatchObject({
+            usage: { windows: { weekly: { usedPercent: 35 } } },
+            refreshing: false,
+            refreshError: expect.stringContaining("without a model request"),
+        });
+        await harness.module.refresh(harness.ctx, "claude");
+        expect(probes).toBe(1);
+    });
+
     it("backs off successful inference probes independently of cheap reads and menu refreshes", async () => {
         vi.useFakeTimers({ now: 1_800_000_000_000 });
         const harness = await createHarness({ sources: ["claude"], start: true });

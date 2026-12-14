@@ -97,7 +97,29 @@ export const providerAccountLoginSchema = Type.Object({
 });
 export type ProviderAccountLogin = Static<typeof providerAccountLoginSchema>;
 
-const providerAccountSignInFieldSchema = Type.Object({
+/**
+ * A model family inside an Antigravity account. Its Claude and GPT models have
+ * separate limits, so this cannot be represented as an account-wide reading.
+ */
+export const geminiUsageSchema = Type.Object({
+    providerId: Type.String(),
+    vendor: Type.Literal("antigravity"),
+    modelIds: Type.Array(Type.String()),
+    capturedAt: Type.Number(),
+    planName: Type.Null(),
+    exhausted: Type.Boolean(),
+    windows: Type.Object({
+        fiveHour: Nullable(providerAccountUsageWindowSchema),
+        weekly: Nullable(providerAccountUsageWindowSchema),
+        monthly: Type.Null(),
+    }),
+    credits: Type.Null(),
+});
+export type GeminiUsage = Static<typeof geminiUsageSchema>;
+
+const providerAccountOptionalFieldsSchema = Type.Object({
+    /** Only on Antigravity. Null before the first Gemini reading. */
+    geminiUsage: Type.Optional(Nullable(geminiUsageSchema)),
     /** Absent for a smart provider and from older daemons; clients treat absent as `unknown`. */
     signIn: Type.Optional(providerAccountSignInSchema),
     /**
@@ -139,7 +161,7 @@ const providerAccountReadStateSchema = Type.Object({
  */
 export const providerAccountUsageStateSchema = Type.Composite([
     providerAccountReadStateSchema,
-    providerAccountSignInFieldSchema,
+    providerAccountOptionalFieldsSchema,
 ]);
 export type ProviderAccountUsageState = Static<typeof providerAccountUsageStateSchema>;
 
@@ -149,7 +171,7 @@ export type ProviderAccountUsageState = Static<typeof providerAccountUsageStateS
  */
 export const providerAccountUsageSnapshotSchema = Type.Composite([
     Type.Required(providerAccountReadStateSchema),
-    providerAccountSignInFieldSchema,
+    providerAccountOptionalFieldsSchema,
 ]);
 
 /** One configured provider, its complete model catalog, and its latest account limits. */
@@ -174,6 +196,8 @@ export const providerUsageRefreshRequestSchema = Type.Object(
         providerIds: Type.Optional(Type.Array(Type.String())),
         /** Read only accounts older than this; defaults to 300000 and is at least 60000. */
         olderThanMs: Type.Optional(Type.Number({ minimum: 0 })),
+        /** Only account endpoints or quota commands, never a model inference. */
+        quotaOnly: Type.Optional(Type.Boolean()),
         /**
          * Protocol 36 or newer: a person asked to re-check now. Ignores `olderThanMs` and the
          * fallback-probe budget; an older daemon answers `400`.

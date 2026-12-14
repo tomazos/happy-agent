@@ -103,7 +103,12 @@ import {
 } from "./impl/readProviderLogin.js";
 import { refreshForeignAgentModels } from "./impl/foreignAgentModels.js";
 import { refreshOpenAICompatibleMetadata } from "./impl/openAICompatibleModels.js";
-import { readAntigravityUsage, type HarnessUsageWindow } from "./impl/harnessUsage.js";
+import {
+    geminiUsage,
+    readAntigravityUsage,
+    type GeminiUsage,
+    type HarnessUsageWindow,
+} from "./impl/harnessUsage.js";
 import {
     hasConfiguredProviderUsageSource,
     loadConfiguredProviderUsage,
@@ -1944,7 +1949,8 @@ export class ConfigModule implements AgentModule {
     readonly #harnessUsage = new Map<
         string,
         {
-            readonly at: number;
+            /** Null until the shared read settles. */
+            at: number | null;
             readonly reading: Promise<readonly HarnessUsageWindow[] | undefined>;
         }
     >();
@@ -3154,16 +3160,22 @@ export class ConfigModule implements AgentModule {
     }
 
     /**
-     * The quota a foreign agent with its own login reports for its account, read at most every
-     * few minutes and only when an agent asks for its options. Only Antigravity reports one;
-     * undefined means no reading.
+     * Agent options reuse the last harness report for five minutes. An admitted provider refresh
+     * requests a new report. Both paths share the same in-flight command for an account.
      */
-    async harnessUsage(providerId: string): Promise<readonly HarnessUsageWindow[] | undefined> {
+    async harnessUsage(
+        providerId: string,
+        refresh?: Context,
+    ): Promise<readonly HarnessUsageWindow[] | undefined> {
         const harness = this.configuration.values.harnesses[providerId];
         if (harness?.type !== "antigravity" || !this.isProviderEnabled(providerId))
             return undefined;
         const cached = this.#harnessUsage.get(providerId);
-        if (cached !== undefined && Date.now() - cached.at < HARNESS_USAGE_MAX_AGE_MS) {
+        if (
+            cached !== undefined &&
+            (cached.at === null ||
+                (refresh === undefined && Date.now() - cached.at < HARNESS_USAGE_MAX_AGE_MS))
+        ) {
             return await cached.reading;
         }
         const route = foreignAgentRoutes(this.configuration).find(
@@ -3171,12 +3183,24 @@ export class ConfigModule implements AgentModule {
         );
         if (route === undefined) return undefined;
         // The account the agent itself signs in with: the machine's environment and its harness's.
-        const reading = readAntigravityUsage({
-            ...process.env,
-            ...foreignAgentStart(route).env,
-        }).catch(() => undefined);
+        const signal =
+            refresh?.lifetime === undefined
+                ? this.#providerLifetime.signal
+                : AbortSignal.any([refresh.lifetime, this.#providerLifetime.signal]);
+        const reading = readAntigravityUsage(
+            { ...process.env, ...this.#environment, ...foreignAgentStart(route).env },
+            signal,
+        ).catch(() => undefined);
+        this.#harnessUsage.set(providerId, { at: null, reading });
+        const windows = await reading;
         this.#harnessUsage.set(providerId, { at: Date.now(), reading });
-        return await reading;
+        return windows;
+    }
+
+    /** Read only the Gemini family; other models on the same harness have separate quotas. */
+    async readGeminiUsage(ctx: Context, providerId: string): Promise<GeminiUsage | null> {
+        const windows = await this.harnessUsage(providerId, ctx);
+        return windows?.length ? geminiUsage(providerId, this.models, windows, Date.now()) : null;
     }
 
     /** The enabled models a picker offers, which leaves out hidden providers and models. */
@@ -4135,7 +4159,8 @@ export class ConfigModule implements AgentModule {
     hasProviderUsageSource(providerId: string): boolean {
         return (
             this.#isAccountEnabled(providerId) &&
-            hasConfiguredProviderUsageSource(this.configuration.values.providers, providerId)
+            (this.configuration.values.harnesses[providerId]?.type === "antigravity" ||
+                hasConfiguredProviderUsageSource(this.configuration.values.providers, providerId))
         );
     }
 

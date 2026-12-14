@@ -11291,6 +11291,13 @@ Response — `200`:
   did not report it. `fableWeekly` is omitted or `null` when the vendor has no Fable meter. Window
   timestamps are epoch milliseconds, `durationMs` is milliseconds, monetary amounts are USD cents,
   and percentages run from 0 to 100.
+- An Antigravity account may include `geminiUsage`. It is null before a successful reading and
+  absent on other types and older daemons. It reports the Gemini model group's allowance,
+  which only applies to the model IDs in `modelIds`. The account-wide `usage` stays null.
+  The object carries `providerId`, `vendor` ("antigravity"), `modelIds` (an array of strings),
+  `capturedAt`, `exhausted`, and the same `windows` shape and units as `usage`. Either
+  `weekly` or `fiveHour` may be null when unreported. `windows.monthly`, `planName` and
+  `credits` are null. The entry's existing read and refresh fields describe this reading.
 - Each window's optional `capturedAt` is when that window itself was last measured. A vendor that
   reports only some windows in band leaves the others as they were, and those keep their own older
   `capturedAt`, so a client can show how old each number is. The reading's `capturedAt` is when its
@@ -11370,6 +11377,11 @@ Request body, every field optional:
   raised to 60000 (one minute), so a client cannot hammer a vendor's rate-limited usage API. An
   account whose blocking window has reset since its reading was captured is read whatever its
   `refreshedAt` says.
+- `quotaOnly` — when true, this request reads only account usage endpoints and quota commands.
+  It never sends an inference probe, even with `force` or after a reset. When only a probe could
+  supply a reading, keep the last reading and indicate the failed refresh. Omission preserves
+  the existing probe policy. Older daemons may reject the field with `400`. Automatic displays
+  must never retry without this restriction.
 - `force` — protocol 36 or newer. `true` means a person asked to re-check now, such as a "Re-check
   all" control. `olderThanMs` is ignored, and the fallback-probe budget described below neither
   holds the read back nor counts it. Every other rule still applies. Clients send it only in direct
@@ -17548,6 +17560,8 @@ version rules. Snapshot-to-stream cursor and version-gap recovery rules remain u
   configuration fields `type`, `enabled`, `models`, and `pool`, which follow `config.updated`:
     - `providerId`, `usage`, `checkedAt`, `error`, `refreshedAt`, `refreshError`, `retryAt`, and
       `refreshing` — exactly as on the `GET /v0/usage` entry.
+    - `geminiUsage` — optional, with the same model scope and null semantics as on the
+      `GET /v0/usage` entry.
     - `signIn` — optional, exactly as on the `GET /v0/usage` entry, so it is absent for a smart
       provider and from older daemons. A change of `signIn` alone emits an event too.
     - `lastUsedAt` and `login` — optional, exactly as on the `GET /v0/usage` entry, so they are

@@ -17,6 +17,7 @@ import {
 
 import {
     ConfigModule,
+    type GeminiUsage,
     type ProviderLoginChange,
     type ProviderLoginTimes,
     type ProviderSignInObservation,
@@ -84,6 +85,8 @@ export type ProviderAccountSignIn = ProviderSignInObservation | "unknown";
 export interface ProviderUsageEntry {
     readonly providerId: string;
     readonly usage: ProviderUsage | null;
+    /** Antigravity's Gemini family only, never a limit on the whole account. */
+    readonly geminiUsage?: GeminiUsage | null;
     /** When the daemon last finished asking, successfully or not. */
     readonly checkedAt: number | null;
     /** Why no reading is available at all. */
@@ -108,6 +111,8 @@ export interface ProviderUsageEntry {
 }
 
 export interface ProviderUsageRefreshOptions {
+    /** An automatic quota display must never spend inference tokens to read a limit. */
+    readonly quotaOnly?: boolean;
     /** The accounts to consider; every enabled account when omitted. */
     readonly providerIds?: readonly string[];
     /** Read only accounts whose reading is older than this. */
@@ -137,6 +142,7 @@ export interface ProviderUsageRefreshResult {
 
 /** How one read of an account is made. */
 export interface ProviderUsageReadOptions {
+    readonly quotaOnly?: boolean;
     /** Skip the read when the account's reading is younger than this. */
     readonly olderThanMs?: number;
     /** A person asked: the fallback-probe budget is neither consulted nor advanced. */
@@ -204,6 +210,9 @@ export class ProviderUsageModule implements AgentModule {
                 {
                     providerId,
                     usage: null,
+                    ...(config.configuration.values.providers[providerId]?.type === "antigravity"
+                        ? { geminiUsage: null }
+                        : {}),
                     checkedAt: null,
                     error: null,
                     refreshedAt: null,
@@ -281,6 +290,9 @@ export class ProviderUsageModule implements AgentModule {
         return [...this.#entries.values()].map((entry) => ({
             ...entry,
             usage: entry.usage === null ? null : structuredClone(entry.usage),
+            ...(entry.geminiUsage === undefined
+                ? {}
+                : { geminiUsage: structuredClone(entry.geminiUsage) }),
         }));
     }
 
@@ -371,11 +383,10 @@ export class ProviderUsageModule implements AgentModule {
             }
             result.started.push(entry.providerId);
             this.#track(
-                this.refresh(
-                    background,
-                    entry.providerId,
-                    olderThanMs === undefined ? { force: true } : { olderThanMs },
-                ),
+                this.refresh(background, entry.providerId, {
+                    ...(olderThanMs === undefined ? { force: true } : { olderThanMs }),
+                    ...(options.quotaOnly ? { quotaOnly: true } : {}),
+                }),
             );
         }
         return result;
@@ -392,8 +403,8 @@ export class ProviderUsageModule implements AgentModule {
             return { providerId, reason: "no_usage_source" };
         }
         if (this.#busy.has(providerId)) return { providerId, reason: "in_flight" };
-        const state = this.accountState(providerId);
-        if (state?.kind === "blocked") {
+        const state = providerAccountState(refreshReading(entry), now);
+        if (state.kind === "blocked") {
             return { providerId, reason: "blocked_until_reset", until: state.resetsAt };
         }
         if (entry.retryAt !== null && now < entry.retryAt) {
@@ -402,7 +413,7 @@ export class ProviderUsageModule implements AgentModule {
         // A reading taken before a blocking window reset says nothing about the account now.
         if (
             olderThanMs !== undefined &&
-            state?.kind !== "resetPassed" &&
+            state.kind !== "resetPassed" &&
             entry.refreshedAt !== null &&
             now - entry.refreshedAt < olderThanMs
         ) {
@@ -691,11 +702,11 @@ export class ProviderUsageModule implements AgentModule {
         if (previous === undefined) return undefined;
         if (!this.#config.hasProviderUsageSource(providerId)) {
             // Nothing can be asked, so record that once instead of announcing it every day.
-            if (previous.usage !== null || previous.error !== null) return previous;
+            if (refreshReading(previous) !== null || previous.error !== null) return previous;
             return this.#set({ ...previous, checkedAt: Date.now(), error: NOT_REPORTED });
         }
         // Nothing about a blocked account can change before its reset, so it is not asked.
-        const state = providerAccountState(previous.usage, Date.now());
+        const state = providerAccountState(refreshReading(previous), Date.now());
         if (state.kind === "blocked") return previous;
         // The provider named the instant it will answer again. Asking sooner earns another
         // refusal and nothing else, so the read is skipped until then.
@@ -712,24 +723,31 @@ export class ProviderUsageModule implements AgentModule {
         this.#set({ ...previous, refreshing: true });
         let probeDeferred = false;
         try {
-            const usage = await this.#config.readProviderUsage(ctx, providerId, {
-                shouldProbe: () => {
-                    // Only a vendor reading may say an account works again after its reset, so
-                    // the read that looks for one is never deferred to save probes.
-                    const admitted =
-                        options.force === true ||
-                        state.kind === "resetPassed" ||
-                        this.#admitProbe(providerId);
-                    probeDeferred = !admitted;
-                    return admitted;
-                },
-                skipUsageEndpoint: this.#skipsUsageEndpoint(providerId),
-                onUsageEndpointRefused: (refusal) => {
-                    this.#recordEndpointRefusal(providerId, refusal);
-                },
-            });
+            const usage =
+                previous.geminiUsage !== undefined
+                    ? await this.#config.readGeminiUsage(ctx, providerId)
+                    : await this.#config.readProviderUsage(ctx, providerId, {
+                          shouldProbe: () => {
+                              if (options.quotaOnly) {
+                                  probeDeferred = true;
+                                  return false;
+                              }
+                              // Only a vendor reading may say an account works again after its reset, so
+                              // the read that looks for one is never deferred to save probes.
+                              const admitted =
+                                  options.force === true ||
+                                  state.kind === "resetPassed" ||
+                                  this.#admitProbe(providerId);
+                              probeDeferred = !admitted;
+                              return admitted;
+                          },
+                          skipUsageEndpoint: this.#skipsUsageEndpoint(providerId),
+                          onUsageEndpointRefused: (refusal) => {
+                              this.#recordEndpointRefusal(providerId, refusal);
+                          },
+                      });
             const missing =
-                usage === null && !probeDeferred
+                usage === null && previous.geminiUsage === undefined && !probeDeferred
                     ? await this.#signInWithoutReading(providerId)
                     : undefined;
             const current = this.#current(providerId);
@@ -737,11 +755,13 @@ export class ProviderUsageModule implements AgentModule {
             if (usage === null) {
                 if (probeDeferred) {
                     const nextAt = this.#probes.get(providerId)?.nextAt ?? now;
-                    const deferred = `Usage was not checked: the next usage probe is allowed at ${new Date(nextAt).toISOString()}.`;
+                    const deferred = options.quotaOnly
+                        ? "The account cannot report its quota without a model request."
+                        : `Usage was not checked: the next usage probe is allowed at ${new Date(nextAt).toISOString()}.`;
                     return this.#set({
                         ...current,
                         checkedAt: now,
-                        error: current.usage === null ? deferred : null,
+                        error: refreshReading(current) === null ? deferred : null,
                         refreshError: deferred,
                         refreshing: false,
                     });
@@ -749,7 +769,7 @@ export class ProviderUsageModule implements AgentModule {
                 return this.#set({
                     ...current,
                     checkedAt: now,
-                    error: current.usage === null ? NOT_REPORTED : null,
+                    error: refreshReading(current) === null ? NOT_REPORTED : null,
                     refreshError: NOT_REPORTED,
                     refreshing: false,
                     ...(missing === undefined ? {} : signedIn(current, missing)),
@@ -757,13 +777,16 @@ export class ProviderUsageModule implements AgentModule {
             }
             // A poll answers about every window it can, so it supersedes the partial readings that
             // arrived in band. What it does not report, it genuinely does not know.
-            const reading = stampWindows(usage);
             return this.#set({
                 ...current,
-                usage: {
-                    ...reading,
-                    planName: reading.planName ?? current.usage?.planName ?? null,
-                },
+                ...(usage.vendor === "antigravity"
+                    ? { geminiUsage: usage }
+                    : {
+                          usage: {
+                              ...stampWindows(usage),
+                              planName: usage.planName ?? current.usage?.planName ?? null,
+                          },
+                      }),
                 checkedAt: now,
                 error: null,
                 refreshedAt: now,
@@ -784,7 +807,7 @@ export class ProviderUsageModule implements AgentModule {
             return this.#set({
                 ...current,
                 checkedAt: Date.now(),
-                error: current.usage === null ? message : null,
+                error: refreshReading(current) === null ? message : null,
                 refreshError: message,
                 retryAt,
                 refreshing: false,
@@ -892,7 +915,9 @@ export class ProviderUsageModule implements AgentModule {
         if (this.#closed) return;
         const entry = this.#entries.get(providerId);
         const resetAt =
-            entry === undefined ? null : resetOf(providerAccountState(entry.usage, Date.now()));
+            entry === undefined
+                ? null
+                : resetOf(providerAccountState(refreshReading(entry), Date.now()));
         if (resetAt === null) {
             this.#cancelRecheck(providerId);
             return;
@@ -940,7 +965,7 @@ export class ProviderUsageModule implements AgentModule {
         await this.refresh(ctx, providerId);
         if (this.#closed || this.#rechecks.get(providerId)?.running !== true) return;
         this.#rechecks.delete(providerId);
-        const state = providerAccountState(this.#current(providerId).usage, Date.now());
+        const state = providerAccountState(refreshReading(this.#current(providerId)), Date.now());
         if (state.kind !== "resetPassed" || state.resetAt !== recheck.resetAt) {
             this.#reconsiderRecheck(providerId);
             return;
@@ -992,6 +1017,11 @@ function signedIn(
     signIn: ProviderSignInObservation,
 ): { readonly signIn?: ProviderAccountSignIn } {
     return entry.signIn === undefined ? {} : { signIn };
+}
+
+/** A family limit controls when to recheck it, without blocking other models on the account. */
+function refreshReading(entry: ProviderUsageEntry): GeminiUsage | ProviderUsage | null {
+    return entry.geminiUsage ?? entry.usage;
 }
 
 function isStale(entry: ProviderUsageEntry, olderThanMs: number, now: number): boolean {

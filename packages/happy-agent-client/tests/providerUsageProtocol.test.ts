@@ -50,6 +50,32 @@ const state = {
 };
 
 describe("provider-account usage protocol", () => {
+    it("accepts the scoped Gemini quota in snapshots and events and rejects malformed readings", () => {
+        const providerId = "antigravity";
+        const geminiUsage = {
+            ...usage,
+            providerId,
+            vendor: "antigravity" as const,
+            modelIds: ["antigravity/gemini-4-argon"],
+            planName: null,
+        };
+        const payload = { ...state, providerId, usage: null, geminiUsage };
+        const entry = { ...payload, type: "antigravity", enabled: true, models: [] };
+        expect(Value.Check(providerUsageUpdatedPayloadSchema, payload)).toBe(true);
+        expect(Value.Check(providerUsageEntrySchema, entry)).toBe(true);
+        expect(
+            Value.Check(providerUsageUpdatedPayloadSchema, { ...payload, geminiUsage: null }),
+        ).toBe(true);
+        expect(Value.Check(providerUsageEntrySchema, { ...entry, geminiUsage: null })).toBe(true);
+        const invalid = { ...geminiUsage, modelIds: undefined };
+        expect(
+            Value.Check(providerUsageUpdatedPayloadSchema, { ...payload, geminiUsage: invalid }),
+        ).toBe(false);
+        expect(Value.Check(providerUsageEntrySchema, { ...entry, geminiUsage: invalid })).toBe(
+            false,
+        );
+    });
+
     it("publishes a complete entry state, never a partial one", () => {
         const event: HappyAgentEvent = {
             cursor: "01900000-0000-7000-8000-000000000001",

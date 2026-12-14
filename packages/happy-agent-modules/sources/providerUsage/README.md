@@ -19,6 +19,11 @@ provider cannot delay another one. A poll answers about every
 window it can, so unlike an in-band reading it supersedes what came before. Reads of one account
 never overlap: polls, rechecks, and client refreshes share its one-at-a-time queue.
 
+Antigravity's Gemini models share a family quota. The entry exposes that allowance under
+`geminiUsage` alongside the applicable catalog model IDs, keeping the account-wide `usage`
+null. Its windows use the same refresh queue and reset scheduling. A full Gemini window
+does not mark the account spent, since the harness also serves models with separate limits.
+
 ## Freshness
 
 Every window carries the `capturedAt` it was measured. A window carried forward keeps its own,

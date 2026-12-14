@@ -497,6 +497,11 @@ import { SubtaskInputError, SubtasksModule } from "../subtasks/index.js";
 
 const API_PROTOCOL_VERSION = 36;
 
+// The pinned SDK predates the optional quota-only refresh flag.
+const usageRefreshSchema = Type.Object(
+    { ...providerUsageRefreshRequestSchema.properties, quotaOnly: Type.Optional(Type.Boolean()) },
+    { additionalProperties: false },
+);
 const addServerConnectionRequestSchema = Type.Object(
     {
         url: Type.String({ minLength: 1, maxLength: 2048 }),
@@ -2212,7 +2217,7 @@ export class ApiModule implements AgentModule {
             }
             if (request.method === "POST" && url.pathname === "/v0/usage/refresh") {
                 const body = await readJson(request, MAX_JSON_BODY_BYTES, true);
-                if (!Value.Check(providerUsageRefreshRequestSchema, body)) {
+                if (!Value.Check(usageRefreshSchema, body)) {
                     throw invalidRequest("The usage refresh request is invalid.");
                 }
                 const refresh: ProviderUsageRefreshResponse = this.#providerUsage.requestRefresh(
@@ -2225,6 +2230,7 @@ export class ApiModule implements AgentModule {
                             ? {}
                             : { olderThanMs: body.olderThanMs }),
                         ...(body.force === undefined ? {} : { force: body.force }),
+                        ...(body.quotaOnly === true ? { quotaOnly: true } : {}),
                     },
                 );
                 sendJson(response, 202, refresh);
@@ -3192,6 +3198,7 @@ export class ApiModule implements AgentModule {
                 this.#journal.appendOutsideMutation("provider.usage.updated", {
                     providerId: entry.providerId,
                     usage: entry.usage,
+                    ...(entry.geminiUsage === undefined ? {} : { geminiUsage: entry.geminiUsage }),
                     checkedAt: entry.checkedAt,
                     error: entry.error,
                     refreshedAt: entry.refreshedAt,
@@ -11151,6 +11158,9 @@ export class ApiModule implements AgentModule {
                     hidden: provider.hidden,
                     models: provider.models,
                     usage: account?.usage ?? null,
+                    ...(account?.geminiUsage === undefined
+                        ? {}
+                        : { geminiUsage: account.geminiUsage }),
                     checkedAt: account?.checkedAt ?? null,
                     error: account?.error ?? null,
                     refreshedAt: account?.refreshedAt ?? null,
