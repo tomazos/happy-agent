@@ -31,6 +31,8 @@ export type AgentMetadataValue = Static<typeof agentMetadataValueSchema>;
 export const agentMessageMetadataSchema = Type.Intersect([
     Type.Object({
         hideFromUser: Type.Optional(Type.Boolean()),
+        /** Trusted module selection, separate from any opaque client metadata. */
+        contextKey: Type.Optional(Type.String({ minLength: 1 })),
     }),
     Type.Record(Type.String(), agentMetadataValueSchema),
 ]);

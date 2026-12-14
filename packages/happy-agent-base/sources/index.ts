@@ -88,6 +88,7 @@ export {
 } from "./openAgentPostgresDatabase.js";
 
 // Provider/model routing and the curated model catalog.
+export { type AgentProviderSessionOptions } from "./AgentPrivateContext.js";
 export { type AgentModel } from "./AgentModel.js";
 export { knownModels, type Model } from "./models.js";
 

@@ -57,6 +57,8 @@ export type AgentBasePersistedEvent =
 
 /** What the `modelChanged` hook sees when a request changes the model or resets its context. */
 export interface AgentBaseModelChange {
+    /** An independent context chosen for this request, with its own source of continuity. */
+    readonly contextKey?: string;
     /** The model in force before this change, absent when none had been set yet. */
     readonly previousModel: string | undefined;
     /** The model now in force. */
@@ -102,11 +104,15 @@ export interface AgentBaseAcceptedMessage {
 export type AgentBaseSystemNotificationBoundary =
     | {
           readonly type: "message";
+          /** Active private context and its previous accepted cursor, if any. */
+          readonly contextKey?: string;
+          readonly previousMessageId?: string;
           /** The queued message about to be appended, with its original identity and metadata. */
           readonly accepted: AgentBaseAcceptedMessage;
       }
     | {
           readonly type: "inference";
+          readonly contextKey?: string;
           /** The request about to start, after pending input, tools, and compaction settle. */
           readonly inference: AgentBaseInferenceStart;
       };

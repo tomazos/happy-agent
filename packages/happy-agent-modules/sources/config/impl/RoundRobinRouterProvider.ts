@@ -1,3 +1,4 @@
+import type { AgentProviderSessionOptions } from "@slopus/happy-agent-base";
 import {
     BaseProvider,
     BaseSession,
@@ -100,14 +101,19 @@ export class RoundRobinRouterProvider extends BaseProvider {
         return choices[randomIndex(choices.length, this.#random())];
     }
 
-    async session(id: string, options: SessionOptions): Promise<BaseSession> {
-        return new RoundRobinRouterSession(id, options, this.#stateFor(id), {
-            candidates: this.#candidates,
-            isEnabled: this.#isEnabled,
-            model: this.#model,
-            resolve: this.#resolve,
-            signal: this.#signal,
-        });
+    async session(id: string, options: AgentProviderSessionOptions): Promise<BaseSession> {
+        return new RoundRobinRouterSession(
+            id,
+            options,
+            this.#stateFor(options.ownerAgentId ?? id),
+            {
+                candidates: this.#candidates,
+                isEnabled: this.#isEnabled,
+                model: this.#model,
+                resolve: this.#resolve,
+                signal: this.#signal,
+            },
+        );
     }
 
     /** A committed human submission permits reevaluation, never an automatic inference retry. */

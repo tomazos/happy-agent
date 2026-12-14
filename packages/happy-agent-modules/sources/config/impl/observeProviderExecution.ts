@@ -1,4 +1,9 @@
-import { agentEffort, agentPermissionMode, agentServiceTier } from "@slopus/happy-agent-base";
+import {
+    type AgentProviderSessionOptions,
+    agentEffort,
+    agentPermissionMode,
+    agentServiceTier,
+} from "@slopus/happy-agent-base";
 import type { CredentialSource, ErrorRecovery, MessageMode } from "@slopus/happy-agent-client";
 import {
     CodexSession,
@@ -43,6 +48,8 @@ export function observeProviderExecution(
     const descriptor = JSON.stringify({ providerId, providerType, credentialSource });
     provider.session = async (...args) => {
         const session = await createSession(...args);
+        const options: AgentProviderSessionOptions = args[1];
+        const agentId = options.ownerAgentId ?? session.id;
         const existing = observedSessions.get(session);
         if (existing !== undefined) {
             // No supported native provider shares sessions between instances. If an adapter
@@ -78,7 +85,7 @@ export function observeProviderExecution(
         const inheritedRun = Object.getOwnPropertyDescriptor(session, "run") === undefined;
         session.run = (ctx, request) => {
             // Capture once at entry, never look up the current operation when a late event lands.
-            const handle = observations.claim(session.id, "inference");
+            const handle = observations.claim(agentId, "inference");
             // This exact credential supplies the native HTTP and WebSocket account header.
             // Copy before any await; never reread mutable login files or provider metadata.
             const principal = nativePrincipal();
@@ -198,7 +205,7 @@ export function observeProviderExecution(
         };
         const compact = session.compact.bind(session);
         session.compact = async (ctx, request) => {
-            const handle = observations.claim(session.id, "compaction");
+            const handle = observations.claim(agentId, "compaction");
             const principal = nativePrincipal();
             const selected = mode(ctx, request);
             let account: MessageMode["account"] = null;

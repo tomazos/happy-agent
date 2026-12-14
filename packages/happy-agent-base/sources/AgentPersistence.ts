@@ -46,6 +46,8 @@ export type AgentRecord =
     | { readonly type: "system"; readonly message: SessionSystemMessage }
     | {
           readonly type: "compaction";
+          /** Identities still protected against duplicate delivery in a resumed context. */
+          readonly messageIds?: readonly string[];
           /** Base-to-provider tool identities required to replay `messages`. */
           readonly contextToolIds: readonly (readonly [id: string, callId: string])[];
           readonly messages: readonly SessionMessage[];

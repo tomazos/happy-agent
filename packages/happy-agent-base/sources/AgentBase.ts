@@ -72,6 +72,12 @@ import type {
 } from "./AgentConfigurationOverride.js";
 import type { AgentPersistence, AgentRecord } from "./AgentPersistence.js";
 import {
+    openPrivateContext,
+    parkPrivateContext,
+    type AgentPrivateContext,
+    type AgentProviderSessionOptions,
+} from "./AgentPrivateContext.js";
+import {
     assistantContextRecord,
     baseContextMessages,
     baseSessionEvent,
@@ -112,6 +118,8 @@ const STEERABLE_STOPPED = Symbol("steerable-stopped");
 const RELOADABLE_STOPPED = Symbol("reloadable-stopped");
 /** Marks a provider context measurement that inference preparation has not evaluated yet. */
 const UNPREPARED_CONTEXT = Symbol("unprepared context");
+/** Limit retained native processes. All private contexts and provider IDs outlive this cache. */
+const MAX_PARKED_SESSIONS = 16;
 
 /**
  * The agents whose run loop the current execution is running inside. Hooks and tool executions
@@ -508,6 +516,12 @@ export class AgentBase {
     #session: BaseSession | undefined;
     /** The provider-facing configuration the current session was created with. */
     #sessionConfig: SessionConfig | undefined;
+    /** Sessions retain their native caches while their private contexts are parked. */
+    #privateContext: AgentPrivateContext | undefined;
+    readonly #parkedSessions = new Map<
+        string,
+        { session: BaseSession; config: SessionConfig | undefined }
+    >();
     /** The conversation under Base-owned identities, reloaded from the store every turn. */
     #messages: SessionMessage[] = [];
     /** Provider-native tool IDs used only when serializing the private provider context. */
@@ -1949,8 +1963,11 @@ export class AgentBase {
             // iterator that has not finished releasing it still holds it, and destroying it
             // underneath that cleanup hands the provider two owners at once.
             await this.#streamsReleased();
-            await this.#session?.destroy();
+            const sessions = [...this.#parkedSessions.values()].map(({ session }) => session);
+            if (this.#session !== undefined) sessions.push(this.#session);
+            this.#parkedSessions.clear();
             this.#session = undefined;
+            await Promise.all(sessions.map(async (session) => await session.destroy()));
         })();
         if (!fromInsideOwnLoop) {
             await this.#closing;
@@ -2745,15 +2762,7 @@ export class AgentBase {
                 // rebuilding unrelated conversation or tool state in the middle of the turn.
                 if (this.#committedQueueDirty) await this.#refreshCommittedQueues(ctx);
                 if (this.#stopAtSafeEdgeRequested()) return "shutdown";
-                let injected = await this.#consumeQueue(
-                    ctx,
-                    this.#steering,
-                    this.#steeringMode,
-                    "steering",
-                );
-                if (!injected.consumed && !needsInference) {
-                    injected = await this.#consumeQueue(ctx, this.#sends, this.#sendMode, "send");
-                }
+                const injected = await this.#consumeQueue(ctx, !needsInference);
                 if (injected.call !== undefined) {
                     if (this.#stopAtSafeEdgeRequested()) return "shutdown";
                     const stopped = await this.#runToolBatch(
@@ -2979,7 +2988,13 @@ export class AgentBase {
      */
     async #resetOverflowedContext(ctx: Context): Promise<boolean> {
         const lastUser = this.#messages.findLastIndex((message) => message.role === "user");
-        const kept = lastUser === -1 ? [] : this.#messages.slice(lastUser);
+        // A private request may rely on the system notifications that immediately
+        // preceded it to identify the participant and quote missing context.
+        let start = lastUser;
+        if (this.#privateContext) {
+            while (start > 0 && this.#messages[start - 1]?.role === "system") start--;
+        }
+        const kept = start === -1 ? [] : this.#messages.slice(start);
         const model = this.#model;
         const reset = await this.#runPersistenceStep(this.#workContext(ctx), async (lockCtx) => {
             let messages: SessionMessage[] = [];
@@ -3017,6 +3032,9 @@ export class AgentBase {
                                 providers: this.#providers,
                                 wasReset: true,
                                 reason: "context_overflow",
+                                ...(this.#privateContext && {
+                                    contextKey: this.#privateContext.key,
+                                }),
                             });
                         } finally {
                             committed.abort();
@@ -3130,6 +3148,7 @@ export class AgentBase {
                       const messages = await this.#appendSystemNotifications(hookCtx, {
                           type: "inference",
                           inference: inferenceStart,
+                          ...(this.#privateContext && { contextKey: this.#privateContext.key }),
                       });
                       await this.#hooks.beforeInferenceTransact?.(hookCtx, inferenceStart);
                       return continuation === undefined ? messages : [continuation, ...messages];
@@ -3669,9 +3688,15 @@ export class AgentBase {
     /** Remove deduplication identities for user records a history replacement is deleting. */
     async #deleteRecordIdentities(ctx: Context, records: readonly AgentRecord[]): Promise<void> {
         for (const record of records) {
-            if (record.type === "user") {
-                await this.#persistence.deleteValue(ctx, `message.${record.id}`);
-                this.#offeredMessageIds.delete(record.id);
+            const ids =
+                record.type === "user"
+                    ? [record.id]
+                    : record.type === "compaction"
+                      ? record.messageIds
+                      : undefined;
+            for (const id of ids ?? []) {
+                await this.#persistence.deleteValue(ctx, `message.${id}`);
+                this.#offeredMessageIds.delete(id);
             }
         }
     }
@@ -3794,23 +3819,20 @@ export class AgentBase {
      */
     async #consumeQueue(
         ctx: Context,
-        queue: QueueEntry[],
-        mode: AgentBaseQueueMode,
-        kind: QueueRequest["kind"],
+        allowSend: boolean,
     ): Promise<{ readonly consumed: boolean; readonly call?: SessionToolCallBlock }> {
-        const prefix = `${kind}.`;
-        /** Filled in once the consumption has committed, then reported to observers. */
         const accepted: AgentBaseAcceptedMessage[] = [];
         let permissionChange: AgentBasePermissionModeChange | undefined;
         let call: SessionToolCallBlock | undefined;
         const consumed = await this.#runPersistenceStep(this.#workContext(ctx), async (lockCtx) => {
-            if (queue.length === 0) return false;
-            // The durable queue, not memory, decides what is left to consume after a restart.
-            const durable = new Set(
-                (await this.#persistence.readValues(lockCtx, prefix)).map(({ key }) => key),
-            );
-            const remaining = queue.filter((entry) => durable.has(entry.key));
-            if (remaining.length !== queue.length) {
+            // The durable queues decide what is left to consume after a restart.
+            const prune = async (queue: QueueEntry[], kind: QueueRequest["kind"]) => {
+                if (queue.length === 0) return;
+                const durable = new Set(
+                    (await this.#persistence.readValues(lockCtx, `${kind}.`)).map(({ key }) => key),
+                );
+                const remaining = queue.filter((entry) => durable.has(entry.key));
+                if (remaining.length === queue.length) return;
                 if (kind === "steering") {
                     for (const entry of queue) {
                         if (!durable.has(entry.key)) {
@@ -3819,32 +3841,64 @@ export class AgentBase {
                     }
                 }
                 queue.splice(0, queue.length, ...remaining);
-            }
+            };
+            await prune(this.#steering, "steering");
+            // A hidden system update (e.g. changed tool options on startup) belongs to the
+            // incoming private request. Answering it separately would wake the previous
+            // provider and create a spurious run. Real steering still outranks every send.
+            const isNotice = (entry: QueueEntry) =>
+                entry.message.role === "system" &&
+                entry.metadata?.hideFromUser === true &&
+                entry.metadata.contextKey === undefined;
+            const first = this.#steering.findIndex((entry) => !isNotice(entry));
+            if (first < 0 && allowSend) await prune(this.#sends, "send");
+            const send =
+                first < 0 &&
+                allowSend &&
+                (this.#steering.length === 0 || this.#sends[0]?.metadata?.contextKey !== undefined);
+            const kind = send ? "send" : "steering";
+            const mode = send ? this.#sendMode : this.#steeringMode;
+            const queue = send ? this.#sends : this.#steering;
             if (queue.length === 0) return false;
-            let count = mode === "all" ? queue.length : 1;
+            const notices = send ? [...this.#steering] : [];
+            let offset = 0;
+            if (!send && first >= 0 && this.#steering[first]!.metadata?.contextKey !== undefined) {
+                offset = first;
+                notices.push(...this.#steering.slice(0, first));
+                for (const entry of this.#steering.slice(first + 1)) {
+                    if (!isNotice(entry)) break;
+                    notices.push(entry);
+                }
+            }
+            let count = mode === "all" && notices.length === 0 ? queue.length : 1;
             // A requested call must be settled before another message can follow it. Its
             // message also owns the effective selection and permission mode for execution.
             for (let index = 0; index < count; index += 1) {
-                if (agentInputTool(queue[index]!.message) !== undefined) {
+                if (agentInputTool(queue[offset + index]!.message) !== undefined) {
                     count = index + 1;
                     break;
                 }
             }
             if (mode === "all" && count > 1) {
+                // Every keyed send has its own cursor and receives a separate response.
+                if (queue[0]!.metadata?.contextKey !== undefined) count = 1;
                 // "All" means every request that can safely share one provider context. A
                 // profile boundary must be answered separately: appending both sides after one
                 // reset would expose an incompatible request to the next profile.
                 let batchProfile = ownAgentRequestProfile(queue[0]?.options.profile);
                 for (let index = 1; index < count; index += 1) {
                     const nextProfile = ownAgentRequestProfile(queue[index]?.options.profile);
-                    if (nextProfile !== batchProfile) {
+                    if (
+                        nextProfile !== batchProfile ||
+                        queue[index]!.metadata?.contextKey !== undefined
+                    ) {
                         count = index;
                         break;
                     }
                     batchProfile = nextProfile;
                 }
             }
-            const batch = queue.slice(0, count);
+            const batch = queue.slice(offset, offset + count);
             const messages = batch.map(
                 ({ message }): AgentQueuedMessage =>
                     message.role === "user"
@@ -3917,9 +3971,22 @@ export class AgentBase {
             // beginning of the fresh context. A compatible provider change keeps the history but
             // still gets a fresh session, since a session is bound to the provider that created it.
             const selectionChanged = provider !== this.#providerId || model !== this.#model;
+            const contextKey = batch[0]!.metadata?.contextKey;
+            // Never share private history across routes, even if two models are compatible.
+            const slot =
+                contextKey === undefined
+                    ? undefined
+                    : JSON.stringify([contextKey, provider, model, profile]);
+            const current = this.#privateContext;
+            const switching = slot !== current?.slot;
+            const cursor = batch[0]!.id;
+            let resumed: Awaited<ReturnType<typeof openPrivateContext>> | undefined;
+            let nextContext =
+                !switching && current ? { ...current, lastMessageId: cursor } : undefined;
+            changed ||= switching || contextKey !== undefined;
             let modelReset = false;
             let injected: SessionSystemMessage | undefined;
-            if (selectionChanged) {
+            if (selectionChanged && !switching) {
                 if (this.#model !== undefined && model !== undefined) {
                     const previousType = this.#providers.typeOf(this.#providerId);
                     const nextType = this.#providers.typeOf(provider);
@@ -3956,11 +4023,13 @@ export class AgentBase {
                     modelReset = model !== this.#model;
                 }
             }
-            let reset = modelReset || profileChanged;
+            let reset = switching || modelReset || profileChanged;
             const appendedMessages: SessionMessage[] = [];
             await this.#recordTransaction(lockCtx, async (txCtx) => {
                 if (
-                    (selectionChanged || (profileChanged && this.#messages.length > 0)) &&
+                    (switching ||
+                        selectionChanged ||
+                        (profileChanged && this.#messages.length > 0)) &&
                     this.#hooks.modelChanged !== undefined &&
                     model !== undefined
                 ) {
@@ -3985,6 +4054,7 @@ export class AgentBase {
                     );
                     try {
                         injected = await this.#hooks.modelChanged(changeCtx, {
+                            ...(contextKey === undefined ? {} : { contextKey }),
                             previousModel: this.#model,
                             model,
                             previousProvider: this.#providerId,
@@ -3992,7 +4062,9 @@ export class AgentBase {
                             providers: this.#providers,
                             wasReset: reset,
                         });
-                    } catch {
+                    } catch (error) {
+                        // A keyed request must never fall back to another context on hook failure.
+                        if (switching) throw error;
                         if (modelReset) {
                             provider = this.#providerId;
                             model = this.#model;
@@ -4009,22 +4081,61 @@ export class AgentBase {
                 // The queue move is atomic with appending the consumed messages and recording
                 // the inference they make due. The store has one owner, so ordinary deletes
                 // are sufficient.
-                for (const entry of batch) {
+                for (const entry of [...batch, ...notices]) {
                     await this.#persistence.deleteValue(txCtx, entry.key);
                 }
                 if (reset) {
-                    await this.#deleteRecordIdentities(txCtx, await this.#persistence.load(txCtx));
+                    const records = await this.#persistence.load(txCtx);
+                    if (current && switching) {
+                        await parkPrivateContext(
+                            txCtx,
+                            this.#persistence,
+                            this.#historyKV,
+                            current,
+                            records,
+                            this.#messages,
+                            this.#providerToolIds,
+                            this.#contextTokens,
+                        );
+                    } else {
+                        await this.#deleteRecordIdentities(txCtx, records);
+                    }
                     await this.#historyKV.clear(txCtx);
                     await this.#persistence.clearRecords(txCtx);
-                    // The erased conversation is what the measurement described.
                     await this.#persistence.deleteValue(txCtx, "context");
-                    if (injected !== undefined) {
+                    if (contextKey !== undefined && slot !== undefined) {
+                        resumed = await openPrivateContext(
+                            txCtx,
+                            this.#persistence,
+                            this.#historyKV,
+                            contextKey,
+                            slot,
+                            cursor,
+                        );
+                        nextContext = resumed.context;
+                        // A private context is reconstructed by its own message hook.
+                        injected = undefined;
+                    } else if (injected !== undefined) {
                         await this.#appendRecord(txCtx, {
                             type: "system",
                             message: injected,
                         });
                     }
                 }
+                // The provider reads these before the request, but only the request selects
+                // provider, profile, permission mode, and the private context cursor.
+                for (const notice of notices) {
+                    await this.#appendRecord(txCtx, {
+                        type: "user",
+                        id: notice.id,
+                        message: notice.message,
+                        ...(notice.metadata === undefined ? {} : { metadata: notice.metadata }),
+                    });
+                    appendedMessages.push(notice.message);
+                }
+                const previousMessageId = switching
+                    ? resumed?.previousMessageId
+                    : current?.lastMessageId;
                 for (const [index, entry] of batch.entries()) {
                     if (this.#hooks.systemNotificationsTransact !== undefined) {
                         const notificationCtx = withAgentContext(txCtx, {
@@ -4040,6 +4151,10 @@ export class AgentBase {
                             (hookCtx) =>
                                 this.#appendSystemNotifications(hookCtx, {
                                     type: "message",
+                                    ...(contextKey === undefined ? {} : { contextKey }),
+                                    ...(previousMessageId === undefined
+                                        ? {}
+                                        : { previousMessageId }),
                                     accepted: {
                                         id: entry.id,
                                         kind,
@@ -4070,6 +4185,7 @@ export class AgentBase {
                 }
                 if (changed) {
                     await this.#persistence.writeValue(txCtx, "settings", {
+                        ...(nextContext && { privateContext: nextContext }),
                         provider,
                         ...(model === undefined ? {} : { model }),
                         ...(effort === undefined ? {} : { effort }),
@@ -4100,19 +4216,24 @@ export class AgentBase {
                         modeChange,
                     );
                 }
-                for (const entry of batch) {
+                // Announce the request first so it owns the public run ID. A notice
+                // still receives its steering acknowledgement in this same transaction.
+                for (const [index, entry] of [...batch, ...notices].entries()) {
+                    const isNotice = index >= batch.length;
+                    const message: AgentBaseAcceptedMessage = {
+                        id: entry.id,
+                        kind: isNotice ? "steering" : kind,
+                        message: entry.message,
+                        ...(entry.metadata === undefined ? {} : { metadata: entry.metadata }),
+                        profile: isNotice ? profile : entry.options.profile,
+                    };
                     await this.#invokeTransactHook(
                         txCtx,
                         selection,
                         this.#hooks.messageAcceptedTransact,
-                        {
-                            id: entry.id,
-                            kind,
-                            message: entry.message,
-                            ...(entry.metadata === undefined ? {} : { metadata: entry.metadata }),
-                            profile: entry.options.profile,
-                        },
+                        message,
                     );
+                    accepted.push(message);
                 }
                 if (requestedCall !== undefined) {
                     await this.#invokeTransactHook(txCtx, selection, this.#hooks.onEventTransact, {
@@ -4125,31 +4246,23 @@ export class AgentBase {
             });
             if (reset) {
                 this.#rotateHistoryKV();
-                // A profile is deliberately absent from provider-facing configuration, but a
-                // reset still requires a fresh provider session even when every visible session
-                // option stayed the same.
-                this.#sessionConfig = undefined;
+                if (switching) this.#switchContextSession(current, nextContext);
+                // A new profile invalidates even an otherwise identical session.
+                else this.#sessionConfig = undefined;
             }
+            this.#privateContext = nextContext;
             // Committed: from here the messages are part of the conversation, so what has to be
             // announced about them is decided now and reported once the transaction commits.
             permissionChange = modeChange;
-            accepted.push(
-                ...batch.map((entry) => ({
-                    id: entry.id,
-                    kind,
-                    message: entry.message,
-                    ...(entry.metadata === undefined ? {} : { metadata: entry.metadata }),
-                    profile: entry.options.profile,
-                })),
-            );
-            queue.splice(0, count);
-            if (kind === "steering") {
-                for (const entry of batch) this.#pendingSteeringInterruptions.delete(entry.id);
+            if (send) this.#sends.splice(0, count);
+            const steeringCount = notices.length + (send ? 0 : count);
+            for (const entry of this.#steering.splice(0, steeringCount)) {
+                this.#pendingSteeringInterruptions.delete(entry.id);
             }
             if (reset) {
-                this.#messages = injected === undefined ? [] : [injected];
-                this.#providerToolIds.clear();
-                this.#contextTokens = undefined;
+                this.#messages = resumed?.messages ?? (injected === undefined ? [] : [injected]);
+                this.#providerToolIds = resumed?.toolIds ?? new Map();
+                this.#contextTokens = resumed?.tokens;
             }
             this.#messages.push(...appendedMessages);
             if (requestedCall !== undefined) {
@@ -4316,7 +4429,10 @@ export class AgentBase {
             }));
             // The persisted settings are the complete effective triple from the last change; an
             // absent field means that setting was effectively unset when it was written.
-            const persisted = settings[0]?.value as AgentBaseMessageOptions | undefined;
+            const persisted = settings[0]?.value as
+                | (AgentBaseMessageOptions & { privateContext?: AgentPrivateContext })
+                | undefined;
+            this.#privateContext = persisted?.privateContext;
             if (persisted !== undefined) {
                 if (persisted.provider !== undefined) this.#providerId = persisted.provider;
                 this.#model = persisted.model;
@@ -5465,6 +5581,42 @@ export class AgentBase {
         }
     }
 
+    /** Reattach only the native session belonging to the newly committed context. */
+    #switchContextSession(
+        previous: AgentPrivateContext | undefined,
+        next: AgentPrivateContext | undefined,
+    ): void {
+        const cached = next && this.#parkedSessions.get(next.sessionId);
+        if (next) this.#parkedSessions.delete(next.sessionId);
+        if (this.#session !== undefined) {
+            if (previous) {
+                this.#parkedSessions.set(previous.sessionId, {
+                    session: this.#session,
+                    config: this.#sessionConfig,
+                });
+            } else {
+                // The ordinary context is handed off on return, never resumed.
+                this.#retireSession(this.#session);
+            }
+        }
+        this.#session = cached?.session;
+        this.#sessionConfig = cached?.config;
+        if (this.#parkedSessions.size > MAX_PARKED_SESSIONS) {
+            const [id, oldest] = this.#parkedSessions.entries().next().value!;
+            this.#parkedSessions.delete(id);
+            this.#retireSession(oldest.session);
+        }
+    }
+
+    /** A detached stream may still be unwinding after an abort. Release its session
+     * only after that cleanup ends, and finish before the next run or close. */
+    #retireSession(session: BaseSession): void {
+        this.#settleLater(
+            Promise.allSettled(this.#streamCleanup).then(() => session.destroy()),
+            "stream",
+        );
+    }
+
     /**
      * Create the provider session on first use — or recreate it when the provider-facing
      * configuration changed, so the model always sees the tool descriptors the agent would
@@ -5500,10 +5652,15 @@ export class AgentBase {
             if (provider === null) {
                 throw new Error(`Provider "${this.#providerId}" is not registered.`);
             }
-            this.#session = await provider.session(this.id, {
+            const options: AgentProviderSessionOptions = {
                 instructions,
                 tools: [...tools],
-            });
+                ...(this.#privateContext && { ownerAgentId: this.id }),
+            };
+            this.#session = await provider.session(
+                this.#privateContext?.sessionId ?? this.id,
+                options,
+            );
             this.#sessionConfig = config;
         }
         return this.#session;
